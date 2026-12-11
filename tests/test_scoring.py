@@ -29,6 +29,13 @@ class ScoreDomainTest(unittest.TestCase):
         result = score_domain("acme-login.com", ["acme"])
         self.assertIn("contains the brand name 'acme'", result["reasons"])
 
+    def test_a_scan_does_not_blame_another_brand(self):
+        for domain in ("came.com", "came.net"):
+            result = score_domain(domain, ["acme"])
+            text = " ".join(result["reasons"])
+            self.assertNotIn("chase", text)
+            self.assertIn("acme", text)
+
     def test_custom_brand_official_domain_is_low_risk(self):
         self.assertEqual(score_domain("acme.com", ["acme"])["score"], 0)
 

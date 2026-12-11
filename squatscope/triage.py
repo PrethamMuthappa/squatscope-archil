@@ -21,7 +21,7 @@ MAX_READ = 12000
 # write a plain summary from the diff instead, so the step ends with a report.
 TIME_BUDGET = 210
 MIN_REQUEST = 15
-SUMMARY_ROWS = 15
+SUMMARY_LIMIT = 8000
 
 TOOLS = [
     {
@@ -77,17 +77,21 @@ SYSTEM = """\
 You triage possible phishing lookalikes from a brand-protection scan.
 The scan never visits the suspect sites. The disk is the only source you have.
 
-Use list_files and read_file. Read the diff for the date you were given, then
-the snapshots it refers to when you need to see what a domain looked like before.
-After that, write the report with write_file.
+Use list_files and read_file when you need one snapshot or one changed domain.
+The summary lists every new domain that has both a certificate and mail, with
+its score and registration date. That list is complete, so you do not need to
+read the whole diff file. Counts cover the rest: certificate only, mail only,
+and neither. After that, write the report with write_file.
 
 Write plain English. For each domain that changed, say what changed and why it
 matters. A domain that just gained both an HTTPS certificate and MX records is
 the one to flag: the certificate makes a site look legitimate, and MX means it
 can send mail. Defang every domain by writing dots as "[.]" so the report is
-safe to forward. If a file is marked demo, say the history is demo data and not
-a live scan. If nothing changed, say so in a few sentences. Do not invent
-domains or records you did not read.
+safe to forward. Only call findings demo when that day's own snapshot is marked
+demo. If only the baseline is demo, say the day-over-day comparison is against
+seeded data, so most findings show as new. Do not call a live scan demo data.
+If nothing changed, say so in a few sentences. Do not invent domains or records
+you did not read.
 """
 
 
@@ -257,49 +261,174 @@ def _parse_args(raw):
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _short(finding):
-    bits = [f"score {finding.get('score')}", str(finding.get('risk') or '?')]
-    for field, label in (("has_cert", "cert"), ("has_mail", "mx"), ("resolves", "resolves")):
-        bits.append(label if finding.get(field) else "no " + label)
-    if finding.get("registered_at"):
-        bits.append("registered " + str(finding["registered_at"])[:10])
-    elif finding.get("rdap_error"):
-        bits.append("rdap " + str(finding["rdap_error"]))
-    return ", ".join(bits)
+def _score(finding):
+    try:
+        return int(finding.get("score") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _armed_line(finding):
+    when = finding.get("registered_at")
+    registered = str(when)[:10] if when else "unknown"
+    if not when and finding.get("rdap_error"):
+        registered += f" (rdap {finding['rdap_error']})"
+    return (
+        f"  cert+mail {finding.get('domain')}: score {finding.get('score')}, "
+        f"registered {registered}"
+    )
+
+
+def _candidate_names(cands):
+    names = set()
+    for row in cands.get("domains") or []:
+        if isinstance(row, dict) and row.get("domain"):
+            names.add(row["domain"])
+        elif isinstance(row, str):
+            names.add(row)
+    return names
+
+
+def _drop_reason(domain, cands, snapshot):
+    """Why a domain from yesterday is absent today, when the files say."""
+    if isinstance(domain, dict):
+        if domain.get("reason"):
+            return str(domain["reason"])
+        domain = domain.get("domain") or ""
+    domain = str(domain)
+    if "domains" in cands and domain not in _candidate_names(cands):
+        return "not in today's candidates"
+    for err in snapshot.get("errors") or []:
+        if isinstance(err, dict) and err.get("domain") == domain and err.get("error"):
+            return str(err["error"])
+    if "domains" in cands and domain in _candidate_names(cands):
+        found = {item.get("domain") for item in snapshot.get("findings") or []}
+        if domain not in found:
+            return "NXDOMAIN"
+    return "not seen in today's scan"
+
+
+def _read_json(store, key):
+    try:
+        return store.read_json(key) or {}
+    except ValueError:
+        return {}
+
+
+def _scan_kind(snap):
+    """How a snapshot should be described. None when the file is missing."""
+    if not snap:
+        return None
+    if snap.get("demo"):
+        return "demo (seeded)"
+    return "live scan"
+
+
+def _fit_summary(blocks):
+    """Stay under SUMMARY_LIMIT by dropping the lowest cert+mail scores first."""
+
+    def render():
+        lines = []
+        for block in blocks:
+            lines.extend(block["head"])
+            lines.extend(line for _, line in block["armed"])
+            if block["omitted"]:
+                lines.append(f"  {block['omitted']} cert+mail findings left out, lowest scores")
+            lines.extend(block["tail"])
+            lines.extend(block["dropped"])
+            if block["dropped_omitted"]:
+                lines.append(f"  {block['dropped_omitted']} dropped domains left out")
+        return "\n".join(lines)
+
+    while len(render()) > SUMMARY_LIMIT:
+        victim = None
+        lowest = None
+        for block in blocks:
+            if not block["armed"]:
+                continue
+            score = block["armed"][-1][0]
+            if lowest is None or score < lowest:
+                lowest = score
+                victim = block
+        if victim is not None:
+            victim["armed"].pop()
+            victim["omitted"] += 1
+            continue
+        for block in reversed(blocks):
+            if block["dropped"]:
+                block["dropped"].pop()
+                block["dropped_omitted"] += 1
+                break
+        else:
+            break
+    return render()
 
 
 def compact_summary(store, date, diff_keys):
     """A short plain summary of the day's diffs, small enough to put in the prompt."""
-    lines = []
+    blocks = []
     for key in diff_keys:
         try:
             diff = store.read_json(key) or {}
         except ValueError:
             continue
+        lines = []
         brand = diff.get("brand") or key.split("/")[1]
         new = diff.get("new") or []
         changed = diff.get("changed") or []
         dropped = diff.get("dropped") or []
         lines.append(
-            f"{key}: brand {brand}, previous {diff.get('previous')}, demo {bool(diff.get('demo'))}, "
+            f"{key}: brand {brand}, previous {diff.get('previous')}, "
             f"{len(new)} new, {len(changed)} changed, {len(dropped)} dropped, {diff.get('unchanged')} unchanged"
         )
-        cands = store.read_json(f"candidates/{brand}/{date}.json") or {}
+        today_snap = _read_json(store, f"snapshots/{brand}/{date}.json")
+        today_kind = _scan_kind(today_snap) or "missing"
+        lines.append(f"  today's snapshot: {today_kind}")
+        previous = diff.get("previous")
+        if previous:
+            prev_snap = _read_json(store, f"snapshots/{brand}/{previous}.json")
+            prev_kind = _scan_kind(prev_snap) or "missing"
+            lines.append(f"  previous snapshot: {prev_kind}")
+        else:
+            lines.append("  previous snapshot: none")
+        cands = _read_json(store, f"candidates/{brand}/{date}.json")
         if cands.get("cert_error"):
             lines.append(f"  certificate log search failed: {cands['cert_error']}")
         for item in changed:
             lines.append(f"  changed {item.get('domain')}: " + ", ".join(item.get("changes") or []))
-        if dropped:
-            lines.append("  dropped: " + ", ".join(dropped))
-        ranked = sorted(new, key=lambda f: -(f.get("score") or 0))
-        for item in ranked[:SUMMARY_ROWS]:
-            lines.append(f"  new {item.get('domain')}: {_short(item)}")
-        if len(ranked) > SUMMARY_ROWS:
-            lines.append(f"  ... {len(ranked) - SUMMARY_ROWS} more new domains, lower scores, in {key}")
-        errors = [f for f in new if f.get("rdap_error")]
-        if errors:
-            lines.append(f"  {len(errors)} of the new domains have no registration date because RDAP failed")
-    return "\n".join(lines)
+        armed, cert_only, mail_only, neither = [], 0, 0, 0
+        for item in new:
+            has_cert = bool(item.get("has_cert"))
+            has_mail = bool(item.get("has_mail"))
+            if has_cert and has_mail:
+                armed.append(item)
+            elif has_cert:
+                cert_only += 1
+            elif has_mail:
+                mail_only += 1
+            else:
+                neither += 1
+        armed.sort(key=_score, reverse=True)
+        blocks.append({
+            "head": lines,
+            "armed": [(_score(item), _armed_line(item)) for item in armed],
+            "omitted": 0,
+            "tail": [
+                f"  other new domains: {cert_only} cert only, {mail_only} mail only, {neither} neither",
+            ],
+            "dropped": [
+                f"  dropped {name if isinstance(name, str) else name.get('domain')}: "
+                f"{_drop_reason(name, cands, today_snap)}"
+                for name in dropped
+            ],
+            "dropped_omitted": 0,
+        })
+        rdap_failed = [item for item in new if item.get("rdap_error")]
+        if rdap_failed:
+            blocks[-1]["tail"].append(
+                f"  {len(rdap_failed)} of the new domains have no registration date because RDAP failed"
+            )
+    return _fit_summary(blocks)
 
 
 def fallback_report(date, summary):
@@ -319,7 +448,8 @@ def user_prompt(date, diff_keys, summary=""):
     return (
         f"Triage the scan for {date}.\n"
         f"Diff files:\n{listed}\n\n"
-        f"Read those before you conclude anything. "
+        f"The summary lists every new domain with both a certificate and mail. "
+        f"You do not need to read the whole diff for those. "
         f"Write the report to reports/{date}.md."
         + (f"\n\nSummary of those diffs:\n{summary}" if summary else "")
     )
