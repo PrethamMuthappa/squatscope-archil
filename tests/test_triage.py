@@ -1,0 +1,107 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from squatscope.store import LocalStore
+from squatscope.triage import dispatch, llm_settings, triage
+
+
+class TriageTest(unittest.TestCase):
+    def test_agent_reads_the_diff_and_writes_a_report(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "date": "2026-12-10",
+                "demo": True,
+                "changed": [{
+                    "domain": "acrne.com",
+                    "changes": ["gained a certificate", "gained mail servers"],
+                }],
+            })
+
+            def complete(messages, tools):
+                names = [tool["function"]["name"] for tool in tools]
+                self.assertIn("read_file", names)
+                # The last assistant turn, if any, is the previous tool round.
+                pending = messages[-1]
+                if pending["role"] == "user":
+                    return {"content": "", "tool_calls": [{
+                        "id": "1",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": json.dumps({"prefix": "diffs"})},
+                    }]}
+                if pending["role"] == "tool" and pending["tool_call_id"] == "1":
+                    return {"content": "", "tool_calls": [{
+                        "id": "2",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "diffs/acme/2026-12-10.json"}),
+                        },
+                    }]}
+                self.assertIn("acrne.com", pending["content"])
+                return {"content": "", "tool_calls": [{
+                    "id": "3",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({
+                            "path": "reports/2026-12-10.md",
+                            "content": "Demo data. acrne[.]com gained a certificate and mail.\n",
+                        }),
+                    },
+                }]}
+
+            # One more round so the loop sees the write and then stops.
+            calls = {"n": 0}
+            real = complete
+
+            def wrapped(messages, tools):
+                calls["n"] += 1
+                if calls["n"] > 3:
+                    return {"content": "done"}
+                return real(messages, tools)
+
+            path = triage(store, "2026-12-10", wrapped)
+            text = store.read_text(path)
+            self.assertIn("acrne[.]com", text)
+            self.assertIn("Demo data", text)
+
+    def test_writes_are_limited_to_reports_and_notes(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            self.assertTrue(dispatch(store, "write_file", {
+                "path": "brands.json", "content": "nope",
+            }).startswith("error:"))
+            self.assertTrue(dispatch(store, "read_file", {"path": "_code/squatscope/cli.py"}).startswith("error:"))
+            self.assertTrue(dispatch(store, "write_file", {
+                "path": "notes/look.txt", "content": "parked, check tomorrow",
+            }).startswith("wrote "))
+
+    def test_final_text_is_saved_when_the_model_does_not_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+
+            def complete(messages, tools):
+                return {"content": "Nothing changed today.\n"}
+
+            triage(store, "2026-12-10", complete)
+            self.assertIn("Nothing changed", store.read_text("reports/2026-12-10.md"))
+
+    def test_github_token_fills_in_the_models_url(self):
+        env = {
+            "GITHUB_TOKEN": "gh-token",
+            "SQUATSCOPE_LLM_MODEL": "openai/gpt-4o-mini",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            settings = llm_settings()
+        self.assertEqual(settings["base_url"], "https://models.github.ai/inference")
+        self.assertEqual(settings["api_key"], "gh-token")
+        self.assertEqual(settings["model"], "openai/gpt-4o-mini")
+
+
+if __name__ == "__main__":
+    unittest.main()
