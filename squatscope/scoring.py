@@ -77,8 +77,17 @@ def risk_level(score):
 
 
 def score_domain(domain, extra_brands=()):
-    """Score a domain from its name. extra_brands are brands you added, on top of BRANDS."""
-    brands = list(dict.fromkeys(BRANDS + list(extra_brands)))
+    """Score a domain from its name.
+
+    With no brand argument the built-in list is used. A scan passes the brand
+    it is watching, and then only that brand is used. Otherwise a name like
+    came.com, scanned for acme, is also close to chase and the reason names
+    the wrong brand.
+    """
+    if extra_brands:
+        brands = list(dict.fromkeys(extra_brands))
+    else:
+        brands = list(BRANDS)
     domain = clean(domain)
     labels = domain.split(".")
     registered, tld = labels[-2], labels[-1]
