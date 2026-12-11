@@ -17,17 +17,25 @@ from .scoring import apply_observations, score_domain
 
 DOH_URL = "https://cloudflare-dns.com/dns-query"
 RDAP_URL = "https://rdap.org/domain/"
+BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json"
 NXDOMAIN = 3
 WORKERS = 8
 
-# rdap.org drops or stalls a burst. Four at a time, three tries, 4s each.
-# If all 80 names time out that is about 80/4 * (4 + 0.5 + 4 + 1 + 4) seconds,
-# under the five-minute exec limit. A normal answer is much shorter.
+# Ask each TLD's own registry RDAP server, found through the IANA bootstrap
+# file, instead of rdap.org. rdap.org answers a burst with HTTP 429, and from
+# the Archil exec most lookups came back 429 even with retries. Going direct
+# also spreads the lookups over several registries. rdap.org is kept as the
+# fallback when the bootstrap file cannot be read or has no server for a TLD.
 RDAP_WORKERS = 4
 RDAP_ATTEMPTS = 3
 RDAP_BACKOFF = 0.5
 RDAP_TIMEOUT = 4
+RDAP_MAX_WAIT = 10
 _rdap_slots = threading.Semaphore(RDAP_WORKERS)
+_bootstrap_lock = threading.Lock()
+_bootstrap = None
+# Its own opener, so the bootstrap fetch is separate from the RDAP requests.
+_bootstrap_opener = urllib.request.build_opener()
 
 
 def dns_query(name, rtype, timeout=5):
@@ -39,34 +47,79 @@ def dns_query(name, rtype, timeout=5):
     return data.get("Status"), data.get("Answer") or []
 
 
+def rdap_servers(timeout=RDAP_TIMEOUT):
+    """TLD -> registry RDAP base URL, from the IANA bootstrap. {} if it can't be read."""
+    global _bootstrap
+    with _bootstrap_lock:
+        if _bootstrap is None:
+            try:
+                req = urllib.request.Request(BOOTSTRAP_URL, headers={"user-agent": "squatscope"})
+                with _bootstrap_opener.open(req, timeout=timeout) as resp:
+                    doc = json.load(resp)
+                table = {}
+                for tlds, urls in doc.get("services") or []:
+                    if not urls:
+                        continue
+                    for tld in tlds:
+                        table[str(tld).lower()] = urls[0]
+                _bootstrap = table
+            except (urllib.error.URLError, TimeoutError, ValueError, OSError, json.JSONDecodeError):
+                return {}
+        return _bootstrap
+
+
+def rdap_url(domain):
+    """Registry RDAP URL for the domain, or the rdap.org URL if there is no server."""
+    tld = domain.rsplit(".", 1)[-1].lower()
+    base = rdap_servers().get(tld)
+    if base:
+        return base.rstrip("/") + "/domain/" + urllib.parse.quote(domain)
+    return RDAP_URL + urllib.parse.quote(domain)
+
+
+def retry_wait(err, attempt):
+    """Seconds to wait before the next try. Honors a Retry-After given in seconds."""
+    header = err.headers.get("Retry-After") if getattr(err, "headers", None) else None
+    if header:
+        try:
+            return max(0.0, min(float(header.strip()), RDAP_MAX_WAIT))
+        except ValueError:
+            pass
+    return RDAP_BACKOFF * (attempt + 1)
+
+
 def registration_date(domain, timeout=RDAP_TIMEOUT):
     """(date, error). date is None when RDAP has no registration event.
 
     error is None when the request itself succeeded. A timeout or a 429 is
-    tried again. 403 and 404 are a final answer, so they are not retried.
+    tried again, waiting for Retry-After when the server sends one. 403 and
+    404 are a final answer, so they are not retried.
     """
+    url = rdap_url(domain)
     with _rdap_slots:
         data = None
         last_error = None
         for attempt in range(RDAP_ATTEMPTS):
+            wait = RDAP_BACKOFF * (attempt + 1)
             try:
                 req = urllib.request.Request(
-                    RDAP_URL + urllib.parse.quote(domain),
+                    url,
                     headers={"accept": "application/rdap+json", "user-agent": "squatscope"},
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.load(resp)
                 break
             except urllib.error.HTTPError as err:
-                err.close()
                 last_error = f"HTTP {err.code}"
+                wait = retry_wait(err, attempt)
+                err.close()
                 if err.code in (403, 404) or attempt == RDAP_ATTEMPTS - 1:
                     return None, last_error
             except (urllib.error.URLError, TimeoutError, ValueError, OSError, json.JSONDecodeError) as err:
                 last_error = str(err) or err.__class__.__name__
                 if attempt == RDAP_ATTEMPTS - 1:
                     return None, last_error
-            time.sleep(RDAP_BACKOFF * (attempt + 1))
+            time.sleep(wait)
     if not isinstance(data, dict):
         return None, last_error or "rdap returned nothing"
     for event in data.get("events") or []:

@@ -5,6 +5,7 @@ import urllib.error
 from datetime import datetime, timezone
 from unittest import mock
 
+import squatscope.enrich as enrich
 from squatscope.enrich import finding_from_facts, registration_date
 
 NOW = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
@@ -26,6 +27,28 @@ def http_error(code):
 
 
 class RegistrationDateTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = enrich._bootstrap
+        # Empty table: no IANA fetch, and .com falls back to rdap.org.
+        enrich._bootstrap = {}
+
+    def tearDown(self):
+        enrich._bootstrap = self._saved
+
+    def test_a_known_tld_asks_its_own_registry(self):
+        enrich._bootstrap = {"com": "https://rdap.verisign.com/com/v1/"}
+        seen = {}
+
+        def urlopen(req, timeout=0):
+            seen["url"] = req.full_url
+            return Response(json.dumps(REGISTERED).encode())
+
+        with mock.patch("squatscope.enrich.urllib.request.urlopen", urlopen):
+            date, err = registration_date("acrne.com")
+        self.assertEqual(date, "2026-11-28T00:00:00Z")
+        self.assertIsNone(err)
+        self.assertEqual(seen["url"], "https://rdap.verisign.com/com/v1/domain/acrne.com")
+
     def test_a_429_is_retried_and_the_date_is_kept(self):
         calls = {"n": 0}
         seen = {}
