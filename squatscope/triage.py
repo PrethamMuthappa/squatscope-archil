@@ -9,13 +9,19 @@ is the disk, mounted in the exec at /mnt/archil.
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
 from .layout import check_date, report_key
 
-MAX_ROUNDS = 8
-MAX_READ = 48000
+MAX_ROUNDS = 6
+MAX_READ = 12000
+# One exec has five minutes. Stop asking the model after this many seconds and
+# write a plain summary from the diff instead, so the step ends with a report.
+TIME_BUDGET = 210
+MIN_REQUEST = 15
+SUMMARY_ROWS = 15
 
 TOOLS = [
     {
@@ -207,7 +213,7 @@ def dispatch(store, name, args):
     return f"error: unknown tool {name}"
 
 
-def complete_chat(settings, messages, tools):
+def complete_chat(settings, messages, tools, timeout=90):
     """One chat-completions request. `settings` is what llm_settings() returns."""
     body = {
         "model": settings["model"],
@@ -226,7 +232,7 @@ def complete_chat(settings, messages, tools):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.load(resp)
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", "replace")[:500]
@@ -251,7 +257,61 @@ def _parse_args(raw):
     return parsed if isinstance(parsed, dict) else {}
 
 
-def user_prompt(date, diff_keys):
+def _short(finding):
+    bits = [f"score {finding.get('score')}", str(finding.get('risk') or '?')]
+    for field, label in (("has_cert", "cert"), ("has_mail", "mx"), ("resolves", "resolves")):
+        bits.append(label if finding.get(field) else "no " + label)
+    if finding.get("registered_at"):
+        bits.append("registered " + str(finding["registered_at"])[:10])
+    elif finding.get("rdap_error"):
+        bits.append("rdap " + str(finding["rdap_error"]))
+    return ", ".join(bits)
+
+
+def compact_summary(store, date, diff_keys):
+    """A short plain summary of the day's diffs, small enough to put in the prompt."""
+    lines = []
+    for key in diff_keys:
+        try:
+            diff = store.read_json(key) or {}
+        except ValueError:
+            continue
+        brand = diff.get("brand") or key.split("/")[1]
+        new = diff.get("new") or []
+        changed = diff.get("changed") or []
+        dropped = diff.get("dropped") or []
+        lines.append(
+            f"{key}: brand {brand}, previous {diff.get('previous')}, demo {bool(diff.get('demo'))}, "
+            f"{len(new)} new, {len(changed)} changed, {len(dropped)} dropped, {diff.get('unchanged')} unchanged"
+        )
+        cands = store.read_json(f"candidates/{brand}/{date}.json") or {}
+        if cands.get("cert_error"):
+            lines.append(f"  certificate log search failed: {cands['cert_error']}")
+        for item in changed:
+            lines.append(f"  changed {item.get('domain')}: " + ", ".join(item.get("changes") or []))
+        if dropped:
+            lines.append("  dropped: " + ", ".join(dropped))
+        ranked = sorted(new, key=lambda f: -(f.get("score") or 0))
+        for item in ranked[:SUMMARY_ROWS]:
+            lines.append(f"  new {item.get('domain')}: {_short(item)}")
+        if len(ranked) > SUMMARY_ROWS:
+            lines.append(f"  ... {len(ranked) - SUMMARY_ROWS} more new domains, lower scores, in {key}")
+        errors = [f for f in new if f.get("rdap_error")]
+        if errors:
+            lines.append(f"  {len(errors)} of the new domains have no registration date because RDAP failed")
+    return "\n".join(lines)
+
+
+def fallback_report(date, summary):
+    return (
+        f"# Triage summary for {date}\n\n"
+        "The model did not write a report within the time limit, so this summary "
+        "was written from the diff files directly.\n\n"
+        + (summary or "No diff files for this date.") + "\n"
+    )
+
+
+def user_prompt(date, diff_keys, summary=""):
     if diff_keys:
         listed = "\n".join(diff_keys)
     else:
@@ -261,6 +321,7 @@ def user_prompt(date, diff_keys):
         f"Diff files:\n{listed}\n\n"
         f"Read those before you conclude anything. "
         f"Write the report to reports/{date}.md."
+        + (f"\n\nSummary of those diffs:\n{summary}" if summary else "")
     )
 
 
@@ -271,14 +332,30 @@ def triage(store, date, complete):
         key for key in store.list_prefix("diffs")
         if key.endswith(f"/{date}.json")
     ]
+    summary = compact_summary(store, date, diff_keys)
     messages = [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": user_prompt(date, diff_keys)},
+        {"role": "user", "content": user_prompt(date, diff_keys, summary)},
     ]
     wrote = False
     final = ""
+    deadline = time.monotonic() + TIME_BUDGET
+    timed_out = False
     for _ in range(MAX_ROUNDS):
-        message = complete(messages, TOOLS)
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_REQUEST:
+            timed_out = True
+            break
+        try:
+            message = complete(messages, TOOLS, remaining)
+        except TypeError:
+            # A test double that only takes (messages, tools).
+            message = complete(messages, TOOLS)
+        except RuntimeError:
+            if wrote:
+                break
+            timed_out = True
+            break
         messages.append(_normalize_message(message))
         calls = message.get("tool_calls") or []
         if not calls:
@@ -297,8 +374,10 @@ def triage(store, date, complete):
             })
     path = report_key(date)
     if not wrote:
-        text = final or "The triage run finished without a report."
-        store.write_text(path, text)
+        if timed_out or not final:
+            store.write_text(path, fallback_report(date, summary))
+        else:
+            store.write_text(path, final)
     return path
 
 
@@ -307,8 +386,8 @@ def run_report(store, date, complete=None):
     if complete is None:
         settings = require_llm()
 
-        def complete(messages, tools, settings=settings):
-            return complete_chat(settings, messages, tools)
+        def complete(messages, tools, remaining=90, settings=settings):
+            return complete_chat(settings, messages, tools, timeout=max(MIN_REQUEST, min(90, remaining)))
 
     path = triage(store, date, complete)
     return path

@@ -36,21 +36,23 @@ The diff records domains that are new, dropped, or changed. The change strings a
 
 ## Triage
 
-After the diff is on the disk, a short tool-calling loop reads it and writes `reports/<date>.md`. The model is any OpenAI-compatible chat endpoint. The prompt does not include the file contents. The model has to call tools, and those tools read and write the store. On an Archil run the store is the disk, mounted in the exec.
+After the diff is on the disk, a short tool-calling loop reads it and writes `reports/<date>.md`. The model is any OpenAI-compatible chat endpoint. The prompt includes a short summary of the diffs. The model can still call tools, and those tools read and write the store. On an Archil run the store is the disk, mounted in the exec.
 
 The tools are `list_files`, `read_file` and `write_file`. Writes are only allowed under `reports/` and `notes/`. The report is supposed to defang domains (`acrne[.]com`) so it is safe to forward, and to say so when the files are marked demo.
 
-GitHub Models:
+DeepSeek is the endpoint this was tested with. The key goes in `SQUATSCOPE_LLM_API_KEY`.
 
 ```
-export SQUATSCOPE_LLM_BASE_URL=https://models.github.ai/inference
-export SQUATSCOPE_LLM_API_KEY="$GITHUB_TOKEN"
-export SQUATSCOPE_LLM_MODEL=openai/gpt-4o-mini
+export SQUATSCOPE_LLM_BASE_URL=https://api.deepseek.com
+export SQUATSCOPE_LLM_API_KEY=your-key
+export SQUATSCOPE_LLM_MODEL=deepseek-chat
 ```
 
-If the API key is unset and `GITHUB_TOKEN` is set, the token is used and the base URL defaults to GitHub Models. The model name is still required.
+GitHub Models is the same three variables (`https://models.github.ai/inference`, a token, and a model name). If the API key is unset and `GITHUB_TOKEN` is set, the token is used and the base URL defaults to GitHub Models. The model name is still required.
 
 An OpenRouter-style endpoint is the same three variables with a different base URL, for example `https://openrouter.ai/api/v1` and a model such as `openrouter/free`.
+
+A slow free model can sit until the exec hits its five-minute limit. The triage step stops after a few minutes and writes a plain summary of the diffs to `reports/<date>.md` instead.
 
 The report step is the only exec that receives those variables. Generate, enrich and diff do not. If they are unset, `squatscope run` still writes the snapshot and the diff and skips the report.
 

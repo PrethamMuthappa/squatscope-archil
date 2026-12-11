@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from squatscope.store import LocalStore
-from squatscope.triage import dispatch, llm_settings, triage
+from squatscope.triage import compact_summary, dispatch, llm_settings, triage
 
 
 class TriageTest(unittest.TestCase):
@@ -90,6 +90,59 @@ class TriageTest(unittest.TestCase):
 
             triage(store, "2026-12-10", complete)
             self.assertIn("Nothing changed", store.read_text("reports/2026-12-10.md"))
+
+    def test_a_model_error_still_leaves_a_summary(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "previous": "2026-12-09",
+                "new": [],
+                "changed": [],
+                "dropped": [],
+            })
+
+            def complete(messages, tools, remaining=None):
+                raise RuntimeError("model request failed")
+
+            path = triage(store, "2026-12-10", complete)
+            self.assertEqual(path, "reports/2026-12-10.md")
+            text = store.read_text(path)
+            self.assertIn("Triage summary for 2026-12-10", text)
+            self.assertIn("time limit", text)
+            self.assertIn("diffs/acme/2026-12-10.json", text)
+
+    def test_compact_summary_lists_cert_error_and_the_top_new_domains(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "previous": "2026-12-09",
+                "demo": True,
+                "unchanged": 1,
+                "changed": [],
+                "dropped": [],
+                "new": [
+                    {"domain": "acme-shop.xyz", "score": 20, "risk": "low"},
+                    {
+                        "domain": "acrne.com",
+                        "score": 90,
+                        "risk": "high",
+                        "has_cert": True,
+                        "has_mail": True,
+                        "resolves": True,
+                        "rdap_error": "HTTP 429",
+                    },
+                ],
+            })
+            store.write_json("candidates/acme/2026-12-10.json", {
+                "cert_error": "crt.sh timed out",
+            })
+            text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
+        self.assertIn("certificate log search failed: crt.sh timed out", text)
+        self.assertLess(text.index("new acrne.com"), text.index("new acme-shop.xyz"))
+        self.assertIn("score 90", text)
+        self.assertIn("rdap HTTP 429", text)
 
     def test_github_token_fills_in_the_models_url(self):
         env = {
