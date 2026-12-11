@@ -30,7 +30,7 @@ _code/                              a copy of this package, so exec can import i
 
 `_code/` is runtime, not history. File listings skip it. Dates are UTC `YYYY-MM-DD`.
 
-A snapshot is the registered domains only. A name that is NXDOMAIN is left out. If DNS fails for a domain that was in yesterday's snapshot, yesterday's row is carried forward and marked `stale`, so a blip does not look like the domain disappeared.
+A snapshot is the registered domains only. A name that is NXDOMAIN is left out. If DNS fails for a domain that was in yesterday's snapshot, yesterday's row is carried forward and marked `stale`, so a blip does not look like the domain disappeared. RDAP is asked up to three times, and only four of those lookups run at once. A 403 or 404 is not retried. When the date still doesn't come back, `registered_at` is empty and `rdap_error` says why.
 
 The diff records domains that are new, dropped, or changed. The change strings are plain: `gained a certificate`, `gained mail servers`, `now points to a server`, `risk rose from 45 to 90`.
 
@@ -81,7 +81,7 @@ squatscope history acmebank
 squatscope report
 ```
 
-`run` calls crt.sh, Cloudflare DNS and rdap.org. crt.sh is often slow. A failure is stored on the candidate file and the typo list still runs. At most 80 names per brand are checked, so one enrich exec stays inside the five-minute limit.
+`run` calls crt.sh, Cloudflare DNS and rdap.org. crt.sh is often slow. A failure is stored on the candidate file and the typo list still runs. At most 80 names per brand are checked. DNS is parallel; RDAP is capped so a slow registration server doesn't push the enrich exec past five minutes.
 
 `report` needs the model variables above. `run` writes a report too, unless you pass `--no-report`.
 
