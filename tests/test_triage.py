@@ -161,8 +161,10 @@ class TriageTest(unittest.TestCase):
                         "has_cert": True,
                         "has_mail": True,
                         "resolves": True,
-                        "rdap_error": "HTTP 429",
+                        "registered_at": "2026-11-28T00:00:00Z",
                     },
+                    {"domain": "acme-login.com", "score": 40, "has_cert": True, "has_mail": False},
+                    {"domain": "acme-mail.com", "score": 30, "has_cert": False, "has_mail": True},
                 ],
             })
             store.write_json("candidates/acme/2026-12-10.json", {
@@ -170,9 +172,99 @@ class TriageTest(unittest.TestCase):
             })
             text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
         self.assertIn("certificate log search failed: crt.sh timed out", text)
-        self.assertLess(text.index("new acrne.com"), text.index("new acme-shop.xyz"))
-        self.assertIn("score 90", text)
-        self.assertIn("rdap HTTP 429", text)
+        self.assertIn("cert+mail acrne.com: score 90, registered 2026-11-28", text)
+        self.assertIn("other new domains: 1 cert only, 1 mail only, 1 neither", text)
+        self.assertNotIn("acme-shop.xyz", text)
+        self.assertNotIn("acme-login.com", text)
+
+    def test_every_cert_and_mail_finding_is_listed(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            new = [
+                {
+                    "domain": f"acme{i}.com",
+                    "score": i,
+                    "has_cert": True,
+                    "has_mail": True,
+                    "registered_at": "2026-01-02T00:00:00Z",
+                }
+                for i in range(20)
+            ]
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "previous": None,
+                "new": new,
+                "changed": [],
+                "dropped": [],
+            })
+            text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
+        for i in range(20):
+            self.assertIn(f"cert+mail acme{i}.com", text)
+        # Highest score first.
+        self.assertLess(text.index("acme19.com"), text.index("acme0.com"))
+
+    def test_summary_cuts_the_lowest_scores_to_stay_short(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            new = [
+                {
+                    "domain": f"{'a' * 40}{i}.com",
+                    "score": i,
+                    "has_cert": True,
+                    "has_mail": True,
+                    "registered_at": "2020-01-01T00:00:00Z",
+                }
+                for i in range(200)
+            ]
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "new": new,
+                "changed": [],
+                "dropped": [],
+            })
+            text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
+        self.assertLessEqual(len(text), 8000)
+        self.assertIn("cert+mail findings left out, lowest scores", text)
+        self.assertIn(f"{'a' * 40}199.com", text)
+        self.assertNotIn(f"{'a' * 40}0.com", text)
+
+    def test_dropped_domains_say_why(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "previous": "2026-12-09",
+                "new": [],
+                "changed": [],
+                "dropped": ["old-typo.com", "gone.com", "mystery.com"],
+            })
+            store.write_json("candidates/acme/2026-12-10.json", {
+                "domains": [{"domain": "gone.com", "sources": ["tracked"]}],
+            })
+            store.write_json("snapshots/acme/2026-12-10.json", {
+                "brand": "acme",
+                "date": "2026-12-10",
+                "demo": False,
+                "findings": [],
+                "errors": [],
+            })
+            text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
+        self.assertIn("dropped old-typo.com: not in today's candidates", text)
+        self.assertIn("dropped gone.com: NXDOMAIN", text)
+        # mystery.com is also absent from the candidate list.
+        self.assertIn("dropped mystery.com: not in today's candidates", text)
+
+    def test_a_drop_with_no_candidate_file_is_just_not_seen(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-10.json", {
+                "brand": "acme",
+                "new": [],
+                "changed": [],
+                "dropped": ["vanished.com"],
+            })
+            text = compact_summary(store, "2026-12-10", ["diffs/acme/2026-12-10.json"])
+        self.assertIn("dropped vanished.com: not seen in today's scan", text)
 
     def test_github_token_fills_in_the_models_url(self):
         env = {
