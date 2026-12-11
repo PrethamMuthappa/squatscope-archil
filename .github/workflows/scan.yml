@@ -1,0 +1,49 @@
+name: scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: UTC date to scan (YYYY-MM-DD). Empty means today.
+        required: false
+        type: string
+      report:
+        description: Write a triage report after the scan
+        type: boolean
+        default: true
+  # Left off so a schedule does not spend the free-plan tool-call allowance.
+  # Uncomment to scan every day at 14:00 UTC (06:00 PT).
+  # schedule:
+  #   - cron: "0 14 * * *"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e .
+      - name: Test
+        run: python -m unittest discover -s tests -t .
+      - name: Scan
+        env:
+          SQUATSCOPE_BACKEND: archil
+          ARCHIL_API_KEY: ${{ secrets.ARCHIL_API_KEY }}
+          ARCHIL_REGION: ${{ secrets.ARCHIL_REGION }}
+          ARCHIL_DISK_NAME: ${{ vars.ARCHIL_DISK_NAME }}
+          SQUATSCOPE_LLM_BASE_URL: ${{ secrets.SQUATSCOPE_LLM_BASE_URL }}
+          SQUATSCOPE_LLM_API_KEY: ${{ secrets.SQUATSCOPE_LLM_API_KEY }}
+          SQUATSCOPE_LLM_MODEL: ${{ secrets.SQUATSCOPE_LLM_MODEL }}
+        run: |
+          set -eu
+          args=()
+          if [ -n "${{ inputs.date }}" ]; then
+            args+=(--date "${{ inputs.date }}")
+          fi
+          if [ "${{ inputs.report }}" != "true" ]; then
+            args+=(--no-report)
+          fi
+          squatscope run "${args[@]}"
