@@ -85,9 +85,11 @@ Write plain English. For each domain that changed, say what changed and why it
 matters. A domain that just gained both an HTTPS certificate and MX records is
 the one to flag: the certificate makes a site look legitimate, and MX means it
 can send mail. Defang every domain by writing dots as "[.]" so the report is
-safe to forward. If a file is marked demo, say the history is demo data and not
-a live scan. If nothing changed, say so in a few sentences. Do not invent
-domains or records you did not read.
+safe to forward. Only call findings demo when that day's own snapshot is marked
+demo. If only the baseline is demo, say the day-over-day comparison is against
+seeded data, so most findings show as new. Do not call a live scan demo data.
+If nothing changed, say so in a few sentences. Do not invent domains or records
+you did not read.
 """
 
 
@@ -268,6 +270,22 @@ def _short(finding):
     return ", ".join(bits)
 
 
+def _read_json(store, key):
+    try:
+        return store.read_json(key) or {}
+    except ValueError:
+        return {}
+
+
+def _scan_kind(snap):
+    """How a snapshot should be described. None when the file is missing."""
+    if not snap:
+        return None
+    if snap.get("demo"):
+        return "demo (seeded)"
+    return "live scan"
+
+
 def compact_summary(store, date, diff_keys):
     """A short plain summary of the day's diffs, small enough to put in the prompt."""
     lines = []
@@ -281,9 +299,19 @@ def compact_summary(store, date, diff_keys):
         changed = diff.get("changed") or []
         dropped = diff.get("dropped") or []
         lines.append(
-            f"{key}: brand {brand}, previous {diff.get('previous')}, demo {bool(diff.get('demo'))}, "
+            f"{key}: brand {brand}, previous {diff.get('previous')}, "
             f"{len(new)} new, {len(changed)} changed, {len(dropped)} dropped, {diff.get('unchanged')} unchanged"
         )
+        today_snap = _read_json(store, f"snapshots/{brand}/{date}.json")
+        today_kind = _scan_kind(today_snap) or "missing"
+        lines.append(f"  today's snapshot: {today_kind}")
+        previous = diff.get("previous")
+        if previous:
+            prev_snap = _read_json(store, f"snapshots/{brand}/{previous}.json")
+            prev_kind = _scan_kind(prev_snap) or "missing"
+            lines.append(f"  previous snapshot: {prev_kind}")
+        else:
+            lines.append("  previous snapshot: none")
         cands = store.read_json(f"candidates/{brand}/{date}.json") or {}
         if cands.get("cert_error"):
             lines.append(f"  certificate log search failed: {cands['cert_error']}")

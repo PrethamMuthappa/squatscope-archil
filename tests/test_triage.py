@@ -112,6 +112,36 @@ class TriageTest(unittest.TestCase):
             self.assertIn("time limit", text)
             self.assertIn("diffs/acme/2026-12-10.json", text)
 
+    def test_summary_says_which_snapshot_is_demo(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = LocalStore(root)
+            store.write_json("diffs/acme/2026-12-11.json", {
+                "brand": "acme",
+                "date": "2026-12-11",
+                "previous": "2026-12-10",
+                # The diff ORs the two days, which is what misled the model.
+                "demo": True,
+                "new": [],
+                "changed": [],
+                "dropped": [],
+            })
+            store.write_json("snapshots/acme/2026-12-11.json", {
+                "brand": "acme",
+                "date": "2026-12-11",
+                "demo": False,
+                "findings": [],
+            })
+            store.write_json("snapshots/acme/2026-12-10.json", {
+                "brand": "acme",
+                "date": "2026-12-10",
+                "demo": True,
+                "findings": [],
+            })
+            text = compact_summary(store, "2026-12-11", ["diffs/acme/2026-12-11.json"])
+        self.assertIn("today's snapshot: live scan", text)
+        self.assertIn("previous snapshot: demo (seeded)", text)
+        self.assertNotIn("today's snapshot: demo", text)
+
     def test_compact_summary_lists_cert_error_and_the_top_new_domains(self):
         with tempfile.TemporaryDirectory() as root:
             store = LocalStore(root)
