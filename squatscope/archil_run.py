@@ -171,13 +171,21 @@ def run_steps(disk, steps, date, report_env=None):
             env = report_env
         result = exec_step(disk, step, date, env=env)
         code = result.exit_code
+        status = getattr(result, "status", None)
         outputs.append({
             "step": step,
             "exit_code": code,
             "stdout": result.stdout,
             "stderr": result.stderr,
         })
-        if code not in (0, None):
+        # A streamed exec that hits the five-minute cap comes back with no
+        # exit code, or with status timed_out / failed / error.
+        if code is None or status in ("timed_out", "failed", "error"):
+            raise RuntimeError(
+                f"{step} failed (exit {code}, status {status}). "
+                "the step likely hit the five-minute exec limit"
+            )
+        if code != 0:
             detail = (result.stderr or result.stdout or "").strip()
             raise RuntimeError(f"{step} failed (exit {code})\n{detail}")
     return outputs

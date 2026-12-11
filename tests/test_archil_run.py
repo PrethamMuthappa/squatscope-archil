@@ -103,6 +103,30 @@ class ArchilRunTest(unittest.TestCase):
         for banned in ("network", "vcpu_count", "mem_size_mib"):
             self.assertNotIn(banned, kwargs)
 
+    def test_a_timed_out_step_is_a_failure(self):
+        cases = [
+            SimpleNamespace(exit_code=None, stdout="", stderr=""),
+            SimpleNamespace(exit_code=None, status="timed_out", stdout="", stderr=""),
+            SimpleNamespace(exit_code=0, status="failed", stdout="", stderr=""),
+            SimpleNamespace(exit_code=0, status="error", stdout="", stderr=""),
+        ]
+        for result in cases:
+            disk = ExecDisk()
+            disk.result = result
+
+            def exec_once(command, result=result, **kwargs):
+                disk.execs.append((command, kwargs))
+                if kwargs.get("stream"):
+                    return SimpleNamespace(wait=lambda: result)
+                return result
+
+            disk.exec = exec_once
+            with self.assertRaises(RuntimeError) as caught:
+                run_steps(disk, ["enrich"], "2026-12-10")
+            message = str(caught.exception)
+            self.assertIn("enrich", message)
+            self.assertIn("five-minute exec limit", message)
+
     def test_a_run_is_one_exec_per_step(self):
         disk = ExecDisk()
         outputs = run_steps(disk, ["generate", "enrich", "diff"], "2026-12-10")
