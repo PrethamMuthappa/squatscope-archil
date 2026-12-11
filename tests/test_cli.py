@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -7,6 +8,7 @@ from unittest import mock
 from squatscope.cli import main
 from squatscope.layout import diff_key
 from squatscope.store import LocalStore
+from tests import force_local_backend
 
 
 class CliTest(unittest.TestCase):
@@ -41,6 +43,22 @@ class CliTest(unittest.TestCase):
             with mock.patch("sys.stderr", err):
                 code = main(["brands", "--root", root, "nope!"])
             self.assertEqual(code, 1)
+
+    def test_an_archil_environment_is_cleared_before_the_test(self):
+        # run() already did this. Checked again so a shell with
+        # SQUATSCOPE_BACKEND=archil cannot point history at a disk.
+        self.assertEqual(os.environ.get("SQUATSCOPE_BACKEND"), "local")
+        self.assertFalse(any(key.startswith("ARCHIL_") for key in os.environ))
+        os.environ["SQUATSCOPE_BACKEND"] = "archil"
+        os.environ["ARCHIL_API_KEY"] = "not-a-real-key"
+        os.environ["ARCHIL_REGION"] = "us-east-1"
+        force_local_backend()
+        with tempfile.TemporaryDirectory() as root:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main(["history", "missing", "--root", root])
+        self.assertEqual(code, 0)
+        self.assertIn("no snapshots", buf.getvalue())
 
     def test_run_without_brands_fails(self):
         with tempfile.TemporaryDirectory() as root:
